@@ -72,6 +72,9 @@ static const cli_app_meta_t APP_META = {
         "  " APP_NAME " --" FLAG_HOST_LONG " example.com --" FLAG_PORT_LONG
         " 443\n\n"
 
+        "  # Check port on IPv6 address\n"
+        "  " APP_NAME " --" FLAG_HOST_LONG " ::1 --" FLAG_PORT_LONG " 8080\n\n"
+
         "  # Check DNS server (UDP)\n"
         "  " APP_NAME " --" FLAG_UDP_LONG " --" FLAG_HOST_LONG
         " 127.0.0.1 --" FLAG_PORT_LONG " 53\n\n"
@@ -100,7 +103,7 @@ static const cli_flag_meta_t UDP_FLAG_META = {
 
 static const cli_flag_meta_t HOST_FLAG_META = {
     .long_name = FLAG_HOST_LONG,
-    .description = "Target hostname or IPv4 address",
+    .description = "Target hostname, IPv4 or IPv6 address",
     .env_variable = FLAG_HOST_ENV,
     .type = FLAG_TYPE_STRING,
     .default_value = {.string_value = "127.0.0.1"},
@@ -258,67 +261,76 @@ static bool set_nonblocking(const int sockfd) {
 }
 
 /**
- * Resolve hostname to IPv4 address.
- * Returns true on success, false on failure.
+ * Resolve the host, preferring IPv4: IPv4 addresses are returned when the
+ * host has any, otherwise its IPv6 addresses. Only the first one is used.
+ *
+ * The host may be an IPv4 literal, an IPv6 literal (without brackets) or a
+ * hostname. Returns NULL on failure; the caller must release the result
+ * with freeaddrinfo().
  */
-static bool resolve_host(const char *host, struct in_addr *addr) {
-  // check for interruption before starting
-  if (interrupted) {
+static struct addrinfo *resolve_host(const char *host, const bool use_tcp) {
+  // getaddrinfo handles numeric addresses of both families as well as
+  // hostnames (thread-safe and modern)
+  static const int families[] = {AF_INET, AF_INET6};
+
+  for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+    // check for interruption before each potentially blocking call
+    if (interrupted) {
+      return NULL;
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *result_addr = NULL;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = families[i];
+    hints.ai_socktype = use_tcp ? SOCK_STREAM : SOCK_DGRAM;
+
+    const int addr_info = getaddrinfo(host, NULL, &hints, &result_addr);
+
+    if (addr_info != 0 || result_addr == NULL) {
+      continue;
+    }
+
+    // check for interruption after potentially blocking call
+    if (interrupted) {
+      freeaddrinfo(result_addr);
+
+      return NULL;
+    }
+
+    return result_addr;
+  }
+
+  return NULL;
+}
+
+/**
+ * Copy a resolved address into the storage and set its port.
+ * Returns false if the address family is not IPv4 or IPv6.
+ */
+static bool make_sockaddr(const struct addrinfo *ai, const int port,
+                          struct sockaddr_storage *out) {
+  if (ai->ai_addr == NULL || ai->ai_addrlen > sizeof(*out)) {
     return false;
   }
 
-  // try to parse as IPv4 address first
-  if (inet_pton(AF_INET, host, addr) == 1) {
+  memset(out, 0, sizeof(*out));
+  memcpy(out, ai->ai_addr, ai->ai_addrlen);
+
+  if (out->ss_family == AF_INET) {
+    ((struct sockaddr_in *)out)->sin_port = htons((uint16_t)port);
+
     return true;
   }
 
-  // resolve as hostname using getaddrinfo (thread-safe and modern)
-  struct addrinfo hints;
-  struct addrinfo *result_addr = NULL;
+  if (out->ss_family == AF_INET6) {
+    ((struct sockaddr_in6 *)out)->sin6_port = htons((uint16_t)port);
 
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;       // IPv4
-  hints.ai_socktype = SOCK_STREAM; // TCP
-
-  const int addr_info = getaddrinfo(host, NULL, &hints, &result_addr);
-
-  // check for interruption after potentially blocking call
-  if (interrupted) {
-    if (result_addr != NULL) {
-      freeaddrinfo(result_addr);
-    }
-
-    return false;
+    return true;
   }
 
-  if (addr_info != 0) {
-    return false;
-  }
-
-  if (result_addr == NULL) {
-    return false;
-  }
-
-  // extract IPv4 address from result
-  // Validate address family before casting
-  if (result_addr->ai_family != AF_INET) {
-    freeaddrinfo(result_addr);
-
-    return false;
-  }
-
-  if (result_addr->ai_addr == NULL) {
-    freeaddrinfo(result_addr);
-
-    return false;
-  }
-
-  const struct sockaddr_in *ipv4 = (struct sockaddr_in *)result_addr->ai_addr;
-  memcpy(addr, &ipv4->sin_addr, sizeof(*addr));
-
-  freeaddrinfo(result_addr);
-
-  return true;
+  return false;
 }
 
 /**
@@ -357,15 +369,15 @@ static bool wait_for_connect(const int sockfd, const int timeout_sec) {
  * Check TCP port accessibility.
  * Returns true if port is open, false otherwise.
  */
-static bool check_tcp_port(const struct in_addr addr, const int port,
-                           const int timeout_sec) {
+static bool check_tcp_port(const struct sockaddr *addr,
+                           const socklen_t addr_len, const int timeout_sec) {
   // check for interruption before starting
   if (interrupted) {
     return false;
   }
 
   // create socket
-  const int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  const int sockfd = socket(addr->sa_family, SOCK_STREAM, 0);
   if (sockfd < 0) {
     return false;
   }
@@ -377,14 +389,6 @@ static bool check_tcp_port(const struct in_addr addr, const int port,
     return false;
   }
 
-  // prepare address
-  struct sockaddr_in server_addr;
-  memset(&server_addr, 0, sizeof(server_addr));
-
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons((uint16_t)port);
-  server_addr.sin_addr = addr;
-
   // check for interruption before connect attempt
   if (interrupted) {
     close(sockfd);
@@ -393,8 +397,7 @@ static bool check_tcp_port(const struct in_addr addr, const int port,
   }
 
   // attempt connection
-  const int ret =
-      connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr));
+  const int ret = connect(sockfd, addr, addr_len);
 
   bool success = false;
 
@@ -422,15 +425,15 @@ static bool check_tcp_port(const struct in_addr addr, const int port,
  * Uses IP_RECVERR for better ICMP error detection on Linux.
  * Returns true if port is confirmed open, false otherwise.
  */
-static bool check_udp_port(const struct in_addr addr, const int port,
-                           const int timeout_sec) {
+static bool check_udp_port(const struct sockaddr *addr,
+                           const socklen_t addr_len, const int timeout_sec) {
   // check for interruption before starting
   if (interrupted) {
     return false;
   }
 
   // create socket
-  const int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+  const int sockfd = socket(addr->sa_family, SOCK_DGRAM, 0);
   if (sockfd < 0) {
     return false;
   }
@@ -439,20 +442,17 @@ static bool check_udp_port(const struct in_addr addr, const int port,
   // effort)
 #ifdef __linux__
   const int on = 1;
-  setsockopt(sockfd, IPPROTO_IP, IP_RECVERR, &on, sizeof(on));
+  if (addr->sa_family == AF_INET6) {
+#ifdef IPV6_RECVERR
+    setsockopt(sockfd, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof(on));
+#endif
+  } else {
+    setsockopt(sockfd, IPPROTO_IP, IP_RECVERR, &on, sizeof(on));
+  }
 #endif
 
-  // prepare address
-  struct sockaddr_in server_addr;
-  memset(&server_addr, 0, sizeof(server_addr));
-
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons((uint16_t)port);
-  server_addr.sin_addr = addr;
-
   // connect() for UDP sets default destination
-  if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) <
-      0) {
+  if (connect(sockfd, addr, addr_len) < 0) {
     close(sockfd);
 
     return false;
@@ -621,6 +621,7 @@ int main(const int argc, const char *argv[]) {
   cli_app_state_t *app = NULL;
   cli_args_parsing_result_t *parsing_result = NULL;
   char *host_value = NULL;
+  struct addrinfo *addrs = NULL;
   char *port_value = NULL;
   char *timeout_value = NULL;
 
@@ -839,8 +840,16 @@ int main(const int argc, const char *argv[]) {
     goto cleanup;
   }
 
-  struct in_addr addr;
-  if (!resolve_host(host_value, &addr)) {
+  // accept an IPv6 literal with or without brackets ("[::1]" or "::1")
+  const char *host = host_value;
+  const size_t host_len = strlen(host_value);
+  if (host_len > 2 && host_value[0] == '[' && host_value[host_len - 1] == ']') {
+    host_value[host_len - 1] = '\0';
+    host = host_value + 1;
+  }
+
+  addrs = resolve_host(host, use_tcp);
+  if (addrs == NULL) {
     if (interrupted) {
       fputs(ERR_INTERRUPTED, stderr);
     } else {
@@ -857,9 +866,16 @@ int main(const int argc, const char *argv[]) {
     goto cleanup;
   }
 
-  // perform the port check
-  const bool success = use_tcp ? check_tcp_port(addr, port, timeout)
-                               : check_udp_port(addr, port, timeout);
+  // perform the port check against the first resolved address only
+  bool success = false;
+  struct sockaddr_storage addr;
+
+  if (make_sockaddr(addrs, port, &addr)) {
+    success = use_tcp ? check_tcp_port((const struct sockaddr *)&addr,
+                                       addrs->ai_addrlen, timeout)
+                      : check_udp_port((const struct sockaddr *)&addr,
+                                       addrs->ai_addrlen, timeout);
+  }
 
   if (!success) {
     fputs("Error: ", stderr);
@@ -867,7 +883,7 @@ int main(const int argc, const char *argv[]) {
     fputs("port ", stderr);
     fputs(port_value, stderr);
     fputs(" on host '", stderr);
-    fputs(host_value, stderr);
+    fputs(host, stderr);
     fputs("' is not accessible\n", stderr);
 
     exit_code = EXIT_FAILURE_CODE;
@@ -878,6 +894,10 @@ int main(const int argc, const char *argv[]) {
 cleanup:
   free_cli_args_parsing_result(parsing_result);
   free_cli_app(app);
+  if (addrs != NULL) {
+    freeaddrinfo(addrs);
+  }
+
   free(host_value);
   free(port_value);
   free(timeout_value);

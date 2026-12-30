@@ -92,23 +92,56 @@ http_url_parsing_result_t http_parse_url(const char *url) {
   }
 
   const char *slash = strchr(start, '/');
-  const char *colon = strchr(start, ':');
+  const char *colon = NULL; // port separator (if any)
+  const char *host = start;
+  size_t host_len = 0;
 
-  // parse hostname and port
-  if (colon != NULL && (slash == NULL || colon < slash)) {
-    // port specified in URL
-    const size_t host_len = (size_t)(colon - start);
+  if (*start == '[') {
+    // bracketed IPv6 literal (RFC 3986): "[" address "]" [ ":" port ]
+    const char *bracket = strchr(start, ']');
 
-    if (host_len == 0) {
-      result.code = URL_PARSING_EMPTY_HOSTNAME;
+    if (bracket == NULL || (slash != NULL && bracket > slash)) {
+      result.code = URL_PARSING_INVALID_IPV6_HOST;
 
       return result;
     }
 
-    result.parsed.host = start;
-    result.parsed.host_len = host_len;
+    // host points inside the brackets (they are not part of the address)
+    host = start + 1;
+    host_len = (size_t)(bracket - host);
 
-    // parse port number
+    if (bracket[1] == ':') {
+      colon = bracket + 1;
+    } else if (bracket[1] != '/' && bracket[1] != '\0') {
+      result.code = URL_PARSING_INVALID_IPV6_HOST;
+
+      return result;
+    }
+  } else {
+    colon = strchr(start, ':');
+
+    if (colon != NULL && slash != NULL && colon > slash) {
+      colon = NULL; // the colon belongs to the path, not to the authority
+    }
+
+    if (colon != NULL) {
+      host_len = (size_t)(colon - start);
+    } else {
+      host_len = slash ? (size_t)(slash - start) : strlen(start);
+    }
+  }
+
+  if (host_len == 0) {
+    result.code = URL_PARSING_EMPTY_HOSTNAME;
+
+    return result;
+  }
+
+  result.parsed.host = host;
+  result.parsed.host_len = host_len;
+
+  // parse port number, if specified in URL (otherwise the default is kept)
+  if (colon != NULL) {
     const char *end_ptr;
     const int parsed_port = parse_port(colon + 1, &end_ptr);
 
@@ -125,18 +158,6 @@ http_url_parsing_result_t http_parse_url(const char *url) {
     }
 
     result.parsed.port = parsed_port;
-  } else {
-    // no port specified, use default
-    const size_t host_len = slash ? (size_t)(slash - start) : strlen(start);
-
-    if (host_len == 0) {
-      result.code = URL_PARSING_EMPTY_HOSTNAME;
-
-      return result;
-    }
-
-    result.parsed.host = start;
-    result.parsed.host_len = host_len;
   }
 
   // parse path component

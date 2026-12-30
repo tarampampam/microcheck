@@ -110,6 +110,9 @@
 #define ERR_URL_INVALID_CHARS_AFTER_PORT                                       \
   "Error: invalid characters after port in URL\n"
 #define ERR_URL_INVALID_PORT "Error: invalid port in URL\n"
+#define ERR_URL_INVALID_IPV6_HOST                                              \
+  "Error: invalid IPv6 address in URL (expected [address] or "                 \
+  "[address]:port)\n"
 #define ERR_URL_PARSING_FAILED "Error: invalid URL format\n"
 #define ERR_HTTPS_NOT_SUPPORTED                                                \
   "Error: HTTPS not supported in this build, use httpscheck binary instead\n"
@@ -187,6 +190,9 @@ static const cli_app_meta_t APP_META = {
         "  # Override both host and port\n"
         "  " APP_NAME " --" FLAG_HOST_LONG " 10.0.0.1 --" FLAG_PORT_LONG
         " 9000 " EXAMPLES_SCHEME "localhost:8080\n\n"
+
+        "  # IPv6 address (must be enclosed in brackets)\n"
+        "  " APP_NAME " " EXAMPLES_SCHEME "[::1]:8080/health\n\n"
 
         "  # Multiple custom headers with timeout\n"
         "  " APP_NAME " -" FLAG_TIMEOUT_SHORT " 10 -" FLAG_HEADER_SHORT
@@ -279,7 +285,7 @@ static const cli_flag_meta_t BASIC_AUTH_ENV_FLAG_META = {
 
 static const cli_flag_meta_t HOST_FLAG_META = {
     .long_name = FLAG_HOST_LONG,
-    .description = "Override hostname from URL",
+    .description = "Override hostname (or IPv4/IPv6 address) from URL",
     .env_variable = "CHECK_HOST",
     .type = FLAG_TYPE_STRING,
 };
@@ -386,63 +392,154 @@ typedef enum {
 } request_result_t;
 
 /**
- * Resolve hostname to IPv4 address.
- * Returns true on success, false on failure.
+ * Connect the socket to the address, waiting at most timeout_ms.
+ *
+ * The connect is performed in non-blocking mode so the timeout can be
+ * enforced; the socket is switched back to blocking mode before returning
+ * REQUEST_SUCCESS.
  */
-static bool resolve_host(const char *host, struct in_addr *addr) {
-  // check for interruption before starting
-  if (interrupted) {
-    return false;
+static request_result_t connect_socket(const int sockfd,
+                                       const struct sockaddr *addr,
+                                       const socklen_t addr_len,
+                                       const int timeout_ms) {
+  const int flags = fcntl(sockfd, F_GETFL, 0);
+  if (flags < 0) {
+    return REQUEST_SOCKET_ERROR;
   }
 
-  // try to parse as IPv4 address first
-  if (inet_pton(AF_INET, host, addr) == 1) {
-    return true;
-  }
+  fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
 
-  // resolve as hostname using getaddrinfo (thread-safe and modern)
-  struct addrinfo hints;
-  struct addrinfo *result_addr = NULL;
-
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;       // IPv4
-  hints.ai_socktype = SOCK_STREAM; // TCP
-
-  const int addr_info = getaddrinfo(host, NULL, &hints, &result_addr);
-
-  // check for interruption after potentially blocking call
-  if (interrupted) {
-    if (result_addr != NULL) {
-      freeaddrinfo(result_addr);
+  if (connect(sockfd, addr, addr_len) < 0) {
+    if (errno != EINPROGRESS) {
+      return REQUEST_SOCKET_ERROR;
     }
 
-    return false;
+    // wait for connection with timeout
+    struct pollfd pfd = {.fd = sockfd, .events = POLLOUT};
+
+    const int poll_result = poll(&pfd, 1, timeout_ms);
+    if (poll_result < 0) {
+      return (errno == EINTR && interrupted) ? REQUEST_INTERRUPTED_ERROR
+                                             : REQUEST_SOCKET_ERROR;
+    }
+
+    if (poll_result == 0) {
+      return REQUEST_TIMEOUT_ERROR;
+    }
+
+    // check for socket errors
+    int so_error = 0;
+    socklen_t len = sizeof(so_error);
+    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len);
+    if (so_error != 0) {
+      return REQUEST_SOCKET_ERROR;
+    }
   }
 
-  if (addr_info != 0) {
-    return false;
+  // restore blocking mode
+  fcntl(sockfd, F_SETFL, flags);
+
+  return REQUEST_SUCCESS;
+}
+
+/**
+ * Resolve the host and establish a TCP connection to it.
+ *
+ * The host may be an IPv4 literal, an IPv6 literal (without brackets) or a
+ * hostname. IPv4 is preferred: the first IPv4 address returned by the
+ * resolver is used, and only when the host has no IPv4 address is its first
+ * IPv6 address used.
+ *
+ * On success, stores a connected socket (in blocking mode) in out_fd and
+ * returns REQUEST_SUCCESS. On failure, out_fd is set to -1.
+ */
+static request_result_t tcp_connect(const char *host, const int port,
+                                    const int connect_timeout_ms, int *out_fd) {
+  *out_fd = -1;
+
+  // check for interruption before starting
+  if (interrupted) {
+    return REQUEST_INTERRUPTED_ERROR;
   }
 
-  // extract IPv4 address from result
-  // Validate address family before casting
-  if (result_addr->ai_family != AF_INET) {
-    freeaddrinfo(result_addr);
+  // getaddrinfo handles numeric addresses of both families as well as
+  // hostnames (thread-safe and modern); IPv4 is resolved first, IPv6 only
+  // when the host has no IPv4 address
+  static const int families[] = {AF_INET, AF_INET6};
+  struct addrinfo *addrs = NULL;
 
-    return false;
+  for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+    struct addrinfo hints;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = families[i];
+    hints.ai_socktype = SOCK_STREAM; // TCP
+
+    const int addr_info = getaddrinfo(host, NULL, &hints, &addrs);
+
+    // check for interruption after potentially blocking call
+    if (interrupted) {
+      if (addr_info == 0 && addrs != NULL) {
+        freeaddrinfo(addrs);
+      }
+
+      return REQUEST_INTERRUPTED_ERROR;
+    }
+
+    if (addr_info == 0 && addrs != NULL) {
+      break;
+    }
+
+    addrs = NULL;
   }
 
-  if (result_addr->ai_addr == NULL) {
-    freeaddrinfo(result_addr);
-
-    return false;
+  if (addrs == NULL) {
+    return REQUEST_DOMAIN_RESOLVING_ERROR;
   }
 
-  const struct sockaddr_in *ipv4 = (struct sockaddr_in *)result_addr->ai_addr;
-  memcpy(addr, &ipv4->sin_addr, sizeof(*addr));
+  // use only the first resolved address
+  struct sockaddr_storage addr;
 
-  freeaddrinfo(result_addr);
+  if (addrs->ai_addr == NULL || addrs->ai_addrlen > sizeof(addr)) {
+    freeaddrinfo(addrs);
 
-  return true;
+    return REQUEST_DOMAIN_RESOLVING_ERROR;
+  }
+
+  memset(&addr, 0, sizeof(addr));
+  memcpy(&addr, addrs->ai_addr, addrs->ai_addrlen);
+
+  // set the port (not resolved by getaddrinfo, to avoid number formatting)
+  if (addr.ss_family == AF_INET) {
+    ((struct sockaddr_in *)&addr)->sin_port = htons((uint16_t)port);
+  } else if (addr.ss_family == AF_INET6) {
+    ((struct sockaddr_in6 *)&addr)->sin6_port = htons((uint16_t)port);
+  } else {
+    freeaddrinfo(addrs);
+
+    return REQUEST_DOMAIN_RESOLVING_ERROR; // unsupported address family
+  }
+
+  const int sockfd = socket(addr.ss_family, SOCK_STREAM, 0);
+  if (sockfd < 0) {
+    freeaddrinfo(addrs);
+
+    return REQUEST_SOCKET_ERROR;
+  }
+
+  const request_result_t result =
+      connect_socket(sockfd, (const struct sockaddr *)&addr, addrs->ai_addrlen,
+                     connect_timeout_ms);
+
+  if (result == REQUEST_SUCCESS) {
+    *out_fd = sockfd;
+  } else {
+    close(sockfd);
+  }
+
+  freeaddrinfo(addrs);
+
+  return result;
 }
 
 #ifdef WITH_TLS
@@ -481,10 +578,11 @@ static request_result_t https_request(const char *method,
     goto cleanup;
   }
 
-  // resolve host first
-  struct in_addr addr;
-  if (!resolve_host(host, &addr)) {
-    result = REQUEST_DOMAIN_RESOLVING_ERROR;
+  // resolve host and establish the TCP connection (IPv4 or IPv6)
+  const request_result_t connect_result =
+      tcp_connect(host, url->port, connect_timeout_ms, &server_fd.fd);
+  if (connect_result != REQUEST_SUCCESS) {
+    result = connect_result;
 
     goto cleanup;
   }
@@ -495,77 +593,7 @@ static request_result_t https_request(const char *method,
     goto cleanup;
   }
 
-  // create socket manually for non-blocking connect
-  server_fd.fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (server_fd.fd < 0) {
-    result = REQUEST_SOCKET_ERROR;
-
-    goto cleanup;
-  }
-
-  // set non-blocking mode
-  const int flags = fcntl(server_fd.fd, F_GETFL, 0);
-  if (flags < 0) {
-    result = REQUEST_SOCKET_ERROR;
-
-    goto cleanup;
-  }
-
-  fcntl(server_fd.fd, F_SETFL, flags | O_NONBLOCK);
-
-  // prepare address
-  struct sockaddr_in server_addr;
-  memset(&server_addr, 0, sizeof(server_addr));
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons((uint16_t)url->port);
-  server_addr.sin_addr = addr;
-
-  // establish connection
-  if (connect(server_fd.fd, (struct sockaddr *)&server_addr,
-              sizeof(server_addr)) < 0) {
-    if (errno != EINPROGRESS) {
-      result = REQUEST_SOCKET_ERROR;
-
-      goto cleanup;
-    }
-
-    // wait for connection with timeout
-    struct pollfd pfd = {.fd = server_fd.fd, .events = POLLOUT};
-    const int poll_result = poll(&pfd, 1, connect_timeout_ms);
-
-    if (poll_result < 0) {
-      result = (errno == EINTR && interrupted) ? REQUEST_INTERRUPTED_ERROR
-                                               : REQUEST_SOCKET_ERROR;
-
-      goto cleanup;
-    }
-
-    if (poll_result == 0) {
-      result = REQUEST_TIMEOUT_ERROR;
-
-      goto cleanup;
-    }
-
-    // check for socket errors
-    int so_error = 0;
-    socklen_t len = sizeof(so_error);
-    getsockopt(server_fd.fd, SOL_SOCKET, SO_ERROR, &so_error, &len);
-    if (so_error != 0) {
-      result = REQUEST_SOCKET_ERROR;
-
-      goto cleanup;
-    }
-  }
-
-  if (interrupted) {
-    result = REQUEST_INTERRUPTED_ERROR;
-
-    goto cleanup;
-  }
-
-  // restore blocking mode and set connect timeout for TLS handshake phase
-  fcntl(server_fd.fd, F_SETFL, flags);
-
+  // set connect timeout for TLS handshake phase (socket is in blocking mode)
   struct timeval tv;
   tv.tv_sec = connect_timeout_ms / 1000;
   tv.tv_usec = (connect_timeout_ms % 1000) * 1000;
@@ -771,10 +799,13 @@ static request_result_t http_request(const char *method,
   memcpy(host, url->host, url->host_len);
   host[url->host_len] = '\0';
 
-  // create TCP socket
-  const int sockfd = socket(AF_INET, SOCK_STREAM, 0);
-  if (sockfd < 0) {
-    result = REQUEST_SOCKET_ERROR;
+  // resolve host and establish the TCP connection (IPv4 or IPv6)
+  int sockfd = -1;
+
+  const request_result_t connect_result =
+      tcp_connect(host, url->port, connect_timeout_ms, &sockfd);
+  if (connect_result != REQUEST_SUCCESS) {
+    result = connect_result;
 
     goto cleanup;
   }
@@ -784,75 +815,6 @@ static request_result_t http_request(const char *method,
     result = REQUEST_SOCKET_ERROR;
 
     goto cleanup;
-  }
-
-  // resolve the host IP address
-  struct in_addr addr;
-  if (!resolve_host(host, &addr)) {
-    result = REQUEST_DOMAIN_RESOLVING_ERROR;
-
-    goto cleanup;
-  }
-
-  // prepare address
-  struct sockaddr_in server_addr;
-  memset(&server_addr, 0, sizeof(server_addr));
-
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons((uint16_t)url->port);
-  server_addr.sin_addr = addr;
-
-  // check for interruption before connection attempt
-  if (interrupted) {
-    result = REQUEST_INTERRUPTED_ERROR;
-
-    goto cleanup;
-  }
-
-  // set non-blocking mode for connect
-  const int flags = fcntl(sockfd, F_GETFL, 0);
-  if (flags < 0) {
-    result = REQUEST_SOCKET_ERROR;
-
-    goto cleanup;
-  }
-
-  fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
-
-  // establish connection
-  if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) <
-      0) {
-    if (errno != EINPROGRESS) {
-      result = REQUEST_SOCKET_ERROR;
-
-      goto cleanup;
-    }
-
-    // wait for connection with timeout
-    struct pollfd pfd = {.fd = sockfd, .events = POLLOUT};
-
-    const int poll_result = poll(&pfd, 1, connect_timeout_ms);
-    if (poll_result < 0) {
-      result = (errno == EINTR && interrupted) ? REQUEST_INTERRUPTED_ERROR
-                                               : REQUEST_SOCKET_ERROR;
-      goto cleanup;
-    }
-
-    if (poll_result == 0) {
-      result = REQUEST_TIMEOUT_ERROR;
-
-      goto cleanup;
-    }
-
-    // check for socket errors
-    int so_error = 0;
-    socklen_t len = sizeof(so_error);
-    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len);
-    if (so_error != 0) {
-      result = REQUEST_SOCKET_ERROR;
-
-      goto cleanup;
-    }
   }
 
   // check for interruption after blocking operation
@@ -870,9 +832,6 @@ static request_result_t http_request(const char *method,
 
     goto cleanup;
   }
-
-  // restore previous socket flags (after non-blocking connect)
-  fcntl(sockfd, F_SETFL, flags);
 
   // send HTTP request with loop
   size_t total_sent = 0;
@@ -1372,6 +1331,7 @@ int main(const int argc, const char *argv[]) {
 
   // validate host override
   const char *host_override = NULL;
+  size_t host_override_len = 0;
   if (host_flag->value.string_value) {
     if (strlen(host_flag->value.string_value) == 0) {
       fputs(ERR_EMPTY_HOST, stderr);
@@ -1380,6 +1340,14 @@ int main(const int argc, const char *argv[]) {
     }
 
     host_override = host_flag->value.string_value;
+    host_override_len = strlen(host_override);
+
+    // accept an IPv6 literal with or without brackets ("[::1]" or "::1")
+    if (host_override_len > 2 && host_override[0] == '[' &&
+        host_override[host_override_len - 1] == ']') {
+      host_override++;
+      host_override_len -= 2;
+    }
   }
 
   // parse and validate port override
@@ -1412,6 +1380,9 @@ int main(const int argc, const char *argv[]) {
     case URL_PARSING_INVALID_CHARS_AFTER_PORT:
       fputs(ERR_URL_INVALID_CHARS_AFTER_PORT, stderr);
       break;
+    case URL_PARSING_INVALID_IPV6_HOST:
+      fputs(ERR_URL_INVALID_IPV6_HOST, stderr);
+      break;
     case URL_PARSING_INVALID_PORT:
       fputs(ERR_URL_INVALID_PORT, stderr);
       break;
@@ -1431,7 +1402,7 @@ int main(const int argc, const char *argv[]) {
                   ? host_override
                   : parsed_url.host, // apply host override if provided
       .host_len = host_override
-                      ? strlen(host_override)
+                      ? host_override_len
                       : parsed_url.host_len, // apply host override if provided
       .port = port_override > 0
                   ? port_override
