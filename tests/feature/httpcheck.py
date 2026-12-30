@@ -13,6 +13,7 @@ The test suite includes:
 - Protocol auto-detection tests (HTTPS only, for URLs without http:// or https://)
 - Fallback tests (for httpscheck binary with HTTP-only server)
 - Port handling edge cases (explicit port preservation during fallback)
+- IPv6 tests against a server bound to ::1 (skipped when IPv6 is unavailable)
 
 Usage:
     python3 httpcheck.py [--bin PATH] [--https] [--cert-dir DIR] [--fallback]
@@ -25,6 +26,7 @@ import subprocess
 import argparse
 import time
 import ssl
+import socket
 import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -58,6 +60,7 @@ class TestCase:
     timeout_override: Optional[float] = None
     https_only: bool = False
     fallback_only: bool = False  # New: for testing HTTPS->HTTP fallback
+    ipv6: bool = False  # run against a server bound to ::1 (skipped if IPv6 is unavailable)
 
 
 class TestHTTPHandler(BaseHTTPRequestHandler):
@@ -227,14 +230,28 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+def ipv6_available() -> bool:
+    """Check whether the IPv6 loopback address (::1) can be bound."""
+    if not socket.has_ipv6:
+        return False
+
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(('::1', 0))
+        return True
+    except OSError:
+        return False
+
+
 class TestServer:
     """Manages test HTTP/HTTPS server lifecycle."""
 
-    def __init__(self, use_https: bool = False, cert_dir: Optional[Path] = None):
+    def __init__(self, use_https: bool = False, cert_dir: Optional[Path] = None, ipv6: bool = False):
         self.server = None
         self.thread = None
         self.port = None
         self.use_https = use_https
+        self.ipv6 = ipv6
         self.protocol = "https" if use_https else "http"
         self.cert_path = None
         self.key_path = None
@@ -245,13 +262,17 @@ class TestServer:
 
     def start(self):
         """Start HTTP/HTTPS server on random available port."""
+        server_class = SecureHTTPServer if self.use_https else ThreadingHTTPServer
+        if self.ipv6:
+            # dynamic subclass, so the IPv4 server classes stay untouched
+            server_class = type(server_class.__name__ + 'V6', (server_class,), {'address_family': socket.AF_INET6})
+
+        address = ('::1' if self.ipv6 else '127.0.0.1', 0)
+
         if self.use_https:
-            self.server = SecureHTTPServer(
-                ('127.0.0.1', 0), TestHTTPHandler,
-                self.cert_path, self.key_path
-            )
+            self.server = server_class(address, TestHTTPHandler, self.cert_path, self.key_path)
         else:
-            self.server = ThreadingHTTPServer(('127.0.0.1', 0), TestHTTPHandler)
+            self.server = server_class(address, TestHTTPHandler)
 
         self.port = self.server.server_address[1]
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
@@ -399,15 +420,28 @@ async def run_all_tests(binary_path: str, test_cases: List[TestCase],
     server = TestServer(use_https=use_https, cert_dir=cert_dir)
     server.start()
 
+    # IPv6 tests run against a second server bound to ::1, when available
+    server_v6 = None
+    if any(tc.ipv6 for tc in filtered_tests) and ipv6_available():
+        server_v6 = TestServer(use_https=use_https, cert_dir=cert_dir, ipv6=True)
+        server_v6.start()
+
     print(f"Running {len(filtered_tests)} tests against {binary_path}...")
     print(f"Server mode: {server_mode}")
     print(f"Server listening on port: {server.port}")
+    if server_v6:
+        print(f"IPv6 server listening on port: {server_v6.port}")
     print()
 
-    passed = failed = 0
+    passed = failed = skipped = 0
 
     for i, test_case in enumerate(filtered_tests, 1):
-        success, error = await run_test(binary_path, test_case, server)
+        if test_case.ipv6 and server_v6 is None:
+            skipped += 1
+            print(f"- [{i}/{len(filtered_tests)}] {test_case.name} (skipped: IPv6 unavailable)")
+            continue
+
+        success, error = await run_test(binary_path, test_case, server_v6 if test_case.ipv6 else server)
         status = "✓" if success else "✗"
 
         if success:
@@ -420,9 +454,11 @@ async def run_all_tests(binary_path: str, test_cases: List[TestCase],
             print(f"  Error: {error}")
 
     server.stop()
+    if server_v6:
+        server_v6.stop()
 
     print()
-    print(f"Results: {passed} passed, {failed} failed out of {len(filtered_tests)} tests")
+    print(f"Results: {passed} passed, {failed} failed, {skipped} skipped out of {len(filtered_tests)} tests")
 
     return failed == 0
 
@@ -962,6 +998,90 @@ def get_test_cases() -> List[TestCase]:
             want_stderr_contains="unknown flag: --unknown-flag",
         ),
 
+        # IPv6 URL syntax (address literals must be enclosed in brackets)
+        TestCase(
+            name="IPv6: unterminated bracket in URL rejected",
+            give_args=["{PROTOCOL}://[::1:{PORT}/"],
+            want_exit_code=1,
+            want_stderr_contains="invalid IPv6 address in URL",
+        ),
+
+        TestCase(
+            name="IPv6: characters after closing bracket rejected",
+            give_args=["{PROTOCOL}://[::1]x:{PORT}/"],
+            want_exit_code=1,
+            want_stderr_contains="invalid IPv6 address in URL",
+        ),
+
+        TestCase(
+            name="IPv6: empty brackets rejected",
+            give_args=["{PROTOCOL}://[]:{PORT}/"],
+            want_exit_code=1,
+            want_stderr_contains="hostname cannot be empty",
+        ),
+
+        TestCase(
+            name="IPv6: invalid port after bracketed address rejected",
+            give_args=["{PROTOCOL}://[::1]:99999/"],
+            want_exit_code=1,
+            want_stderr_contains="invalid port in URL",
+        ),
+
+        # IPv6 connectivity (against a server bound to ::1)
+        TestCase(
+            name="IPv6: Request to bracketed address",
+            give_args=["{PROTOCOL}://[::1]:{PORT}/health"],
+            want_exit_code=0,
+            want_method="GET",
+            want_url_path="/health",
+            want_headers={"Host": "[::1]:{PORT}"},
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: Host override with unbracketed address",
+            give_args=["--host", "::1", "-p", "{PORT}", "{PROTOCOL}://example.com:8080/path"],
+            want_exit_code=0,
+            want_url_path="/path",
+            want_headers={"Host": "[::1]:{PORT}"},
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: Host override with bracketed address",
+            give_args=["--host", "[::1]", "-p", "{PORT}", "{PROTOCOL}://example.com:8080/path"],
+            want_exit_code=0,
+            want_url_path="/path",
+            want_headers={"Host": "[::1]:{PORT}"},
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: Host override from environment variable",
+            give_args=["{PROTOCOL}://example.com:8080/"],
+            give_env={"CHECK_HOST": "::1", "CHECK_PORT": "{PORT}"},
+            want_exit_code=0,
+            want_headers={"Host": "[::1]:{PORT}"},
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: POST request to bracketed address",
+            give_args=["-m", "POST", "{PROTOCOL}://[::1]:{PORT}/api"],
+            want_exit_code=0,
+            want_method="POST",
+            want_url_path="/api",
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: Error status from bracketed address",
+            give_args=["{PROTOCOL}://[::1]:{PORT}/"],
+            server_status=500,
+            want_exit_code=1,
+            ipv6=True,
+        ),
+
         # Edge cases
         TestCase(
             name="URL with port but no path",
@@ -1432,6 +1552,36 @@ def get_test_cases() -> List[TestCase]:
         ),
 
         TestCase(
+            name="IPv6: HTTPS request to bracketed address",
+            give_args=["https://[::1]:{PORT}/health"],
+            want_exit_code=0,
+            want_url_path="/health",
+            want_headers={"Host": "[::1]:{PORT}"},
+            https_only=True,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: Auto-detect HTTPS for bracketed address without protocol",
+            give_args=["[::1]:{PORT}/health"],
+            want_exit_code=0,
+            want_url_path="/health",
+            want_headers={"Host": "[::1]:{PORT}"},
+            https_only=True,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: HTTPS host override with unbracketed address",
+            give_args=["--host", "::1", "-p", "{PORT}", "https://example.com/path"],
+            want_exit_code=0,
+            want_url_path="/path",
+            want_headers={"Host": "[::1]:{PORT}"},
+            https_only=True,
+            ipv6=True,
+        ),
+
+        TestCase(
             name="Auto-detect: Just hostname without port or protocol",
             give_args=["localhost/health"],
             give_env={"CHECK_PORT": "{PORT}"},
@@ -1649,6 +1799,16 @@ def get_test_cases() -> List[TestCase]:
             want_exit_code=0,
             want_url_path="/health",
             fallback_only=True,
+        ),
+
+        TestCase(
+            name="Fallback: Bracketed IPv6 address without protocol",
+            give_args=["[::1]:{PORT}/health"],
+            want_exit_code=0,
+            want_url_path="/health",
+            want_headers={"Host": "[::1]:{PORT}"},
+            fallback_only=True,
+            ipv6=True,
         ),
 
         # Security tests

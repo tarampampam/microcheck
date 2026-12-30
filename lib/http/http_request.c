@@ -260,15 +260,34 @@ http_request_build_result_t http_build_request(const char *method,
   }
 
   // add "Host" header: `Host: <host>[:<port_if_non_standard_for_proto>]\r\n`
+  // (where <host> is `[<address>]` for IPv6 literals)
   if (url->host && url->host_len > 0) {
     buf = append_str(buf, &pos, &capacity, "Host: ");
     if (!buf) {
       goto allocation_failed;
     }
 
+    // an IPv6 literal (the only kind of host containing ':') must be wrapped
+    // in brackets, otherwise it is ambiguous with the port separator
+    const bool is_ipv6_literal = memchr(url->host, ':', url->host_len) != NULL;
+
+    if (is_ipv6_literal) {
+      buf = append_str(buf, &pos, &capacity, "[");
+      if (!buf) {
+        goto allocation_failed;
+      }
+    }
+
     buf = append_mem(buf, &pos, &capacity, url->host, url->host_len);
     if (!buf) {
       goto allocation_failed;
+    }
+
+    if (is_ipv6_literal) {
+      buf = append_str(buf, &pos, &capacity, "]");
+      if (!buf) {
+        goto allocation_failed;
+      }
     }
 
     // append port if non-standard for protocol

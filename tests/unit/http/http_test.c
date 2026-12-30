@@ -488,7 +488,105 @@ static void test_http_parse_url(void) {
                    result.parsed.path_len) == 0);
   }
 
+  { // IPv6 literal with port and path (brackets are not part of the host)
+    const http_url_parsing_result_t result =
+        http_parse_url("http://[::1]:8080/health");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.proto == PROTO_HTTP);
+    assert(result.parsed.host_len == 3);
+    assert(strncmp(result.parsed.host, "::1", result.parsed.host_len) == 0);
+    assert(result.parsed.port == 8080);
+    assert(result.parsed.path_len == 7);
+    assert(strncmp(result.parsed.path, "/health", result.parsed.path_len) == 0);
+  }
+
+  { // IPv6 literal without port (default port is used)
+    const http_url_parsing_result_t result =
+        http_parse_url("https://[2001:db8::1]/");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.proto == PROTO_HTTPS);
+    assert(result.parsed.host_len == 11);
+    assert(strncmp(result.parsed.host, "2001:db8::1", result.parsed.host_len) ==
+           0);
+    assert(result.parsed.port == 443);
+    assert(result.parsed.path_len == 1);
+  }
+
+  { // IPv6 literal without port and path
+    const http_url_parsing_result_t result = http_parse_url("http://[fd00::2]");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.host_len == 7);
+    assert(strncmp(result.parsed.host, "fd00::2", result.parsed.host_len) == 0);
+    assert(result.parsed.port == 80);
+    assert(result.parsed.path_len == 1);
+    assert(strncmp(result.parsed.path, "/", result.parsed.path_len) == 0);
+  }
+
+  { // IPv6 literal without protocol, with port
+    const http_url_parsing_result_t result = http_parse_url("[::1]:9000/x");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.proto == PROTO_NONE);
+    assert(result.parsed.host_len == 3);
+    assert(strncmp(result.parsed.host, "::1", result.parsed.host_len) == 0);
+    assert(result.parsed.port == 9000);
+  }
+
+  { // IPv6 literal, colons and brackets inside the path are left alone
+    const http_url_parsing_result_t result =
+        http_parse_url("http://[::1]/a:b/[c]");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.host_len == 3);
+    assert(result.parsed.port == 80);
+    assert(result.parsed.path_len == 8);
+    assert(strncmp(result.parsed.path, "/a:b/[c]", result.parsed.path_len) ==
+           0);
+  }
+
+  { // colon in the path of a host without port is not a port separator
+    const http_url_parsing_result_t result =
+        http_parse_url("http://example.com/a:b");
+
+    assert(result.code == URL_PARSING_OK);
+    assert(result.parsed.host_len == 11);
+    assert(result.parsed.port == 80);
+    assert(result.parsed.path_len == 4);
+  }
+
   {   // errors
+    { // invalid IPv6 literal
+      assert(http_parse_url("http://[::1").code ==
+             URL_PARSING_INVALID_IPV6_HOST); // missing closing bracket
+
+      assert(http_parse_url("http://[::1/path]").code ==
+             URL_PARSING_INVALID_IPV6_HOST); // bracket closed inside the path
+
+      assert(http_parse_url("http://[::1]abc/path").code ==
+             URL_PARSING_INVALID_IPV6_HOST); // garbage after the bracket
+
+      assert(http_parse_url("http://[]/path").code ==
+             URL_PARSING_EMPTY_HOSTNAME); // nothing inside the brackets
+
+      assert(http_parse_url("http://[]:80/path").code ==
+             URL_PARSING_EMPTY_HOSTNAME); // nothing inside the brackets
+
+      assert(http_parse_url("http://[::1]:/path").code ==
+             URL_PARSING_INVALID_PORT); // empty port
+
+      assert(http_parse_url("http://[::1]:0/path").code ==
+             URL_PARSING_INVALID_PORT); // port out of range
+
+      assert(http_parse_url("http://[::1]:80x/path").code ==
+             URL_PARSING_INVALID_CHARS_AFTER_PORT); // invalid chars after port
+
+      assert(http_parse_url("http://::1/path").code ==
+             URL_PARSING_EMPTY_HOSTNAME); // IPv6 literal must be bracketed
+    }
+
     { // invalid port
       assert(http_parse_url("http://example.com:0/path").code ==
              URL_PARSING_INVALID_PORT); // too small
@@ -768,6 +866,45 @@ static void test_http_build_request(void) {
 
     const char *expected_request = "GET /index.html HTTP/1.1\r\n"
                                    "Host: example.com\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n";
+
+    assert_string_buffers_equal(expected_request, strlen(expected_request),
+                                result.buffer, result.length);
+
+    free(result.buffer);
+  }
+
+  { // IPv6 host with non-standard port: brackets are added in Host header
+    const http_url_parsed_t url = make_url(PROTO_HTTP, "::1", 8080, "/health");
+
+    const http_request_build_result_t result =
+        http_build_request("GET", &url, NULL);
+
+    assert(result.code == HTTP_REQUEST_BUILD_OK);
+
+    const char *expected_request = "GET /health HTTP/1.1\r\n"
+                                   "Host: [::1]:8080\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n";
+
+    assert_string_buffers_equal(expected_request, strlen(expected_request),
+                                result.buffer, result.length);
+
+    free(result.buffer);
+  }
+
+  { // IPv6 host with standard port: brackets without port in Host header
+    const http_url_parsed_t url =
+        make_url(PROTO_HTTPS, "2001:db8::1", 443, "/");
+
+    const http_request_build_result_t result =
+        http_build_request("GET", &url, NULL);
+
+    assert(result.code == HTTP_REQUEST_BUILD_OK);
+
+    const char *expected_request = "GET / HTTP/1.1\r\n"
+                                   "Host: [2001:db8::1]\r\n"
                                    "Connection: close\r\n"
                                    "\r\n";
 

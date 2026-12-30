@@ -10,6 +10,9 @@ This test suite validates the portcheck binary by:
 Some tests connect to real public servers (DNS, STUN) to verify
 network connectivity handling. These tests require internet access.
 
+IPv6 tests run against a server bound to ::1 and are skipped when IPv6 is
+unavailable.
+
 Usage:
     python3 portcheck.py [--bin PATH]
 """
@@ -32,6 +35,7 @@ from pathlib import Path
 DEFAULT_BINARY = './portcheck'
 DEFAULT_TIMEOUT = 10.0
 SERVER_START_DELAY = 0.5
+IPV6_AVAILABLE = None  # resolved once in main()
 
 
 @dataclass
@@ -47,6 +51,7 @@ class TestCase:
     use_udp: bool = False
     server_close_immediately: bool = False
     no_server: bool = False
+    ipv6: bool = False  # bind the server to ::1 (skipped if IPv6 is unavailable)
 
 
 class TCPTestHandler(socketserver.BaseRequestHandler):
@@ -107,22 +112,38 @@ class ThreadingUDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
     allow_reuse_address = True
 
 
+def ipv6_available() -> bool:
+    """Check whether the IPv6 loopback address (::1) can be bound."""
+    if not socket.has_ipv6:
+        return False
+
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(('::1', 0))
+        return True
+    except OSError:
+        return False
+
+
 class TestServer:
     """Manages test TCP/UDP server lifecycle."""
 
-    def __init__(self, use_udp: bool = False):
+    def __init__(self, use_udp: bool = False, ipv6: bool = False):
         self.server = None
         self.thread = None
         self.port = None
         self.use_udp = use_udp
+        self.ipv6 = ipv6
         self.protocol = "UDP" if use_udp else "TCP"
 
     def start(self):
         """Start TCP/UDP server on random available port."""
-        if self.use_udp:
-            self.server = ThreadingUDPServer(('127.0.0.1', 0), UDPTestHandler)
-        else:
-            self.server = ThreadingTCPServer(('127.0.0.1', 0), TCPTestHandler)
+        server_class, handler = (ThreadingUDPServer, UDPTestHandler) if self.use_udp else (ThreadingTCPServer, TCPTestHandler)
+        if self.ipv6:
+            # dynamic subclass, so the IPv4 server classes stay untouched
+            server_class = type(server_class.__name__ + 'V6', (server_class,), {'address_family': socket.AF_INET6})
+
+        self.server = server_class(('::1' if self.ipv6 else '127.0.0.1', 0), handler)
 
         self.port = self.server.server_address[1]
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
@@ -222,19 +243,23 @@ async def run_test_case(
     test_case: TestCase,
     test_num: int,
     total_tests: int
-) -> bool:
+) -> Optional[bool]:
     """
     Execute a single test case.
 
     Returns:
-        True if test passed, False otherwise
+        True if test passed, False otherwise, None if skipped
     """
     server = None
+
+    if test_case.ipv6 and not IPV6_AVAILABLE:
+        print(f"- [{test_num}/{total_tests}] {test_case.name} (skipped: IPv6 unavailable)")
+        return None
 
     try:
         # Start server if needed
         if not test_case.no_server:
-            server = TestServer(use_udp=test_case.use_udp)
+            server = TestServer(use_udp=test_case.use_udp, ipv6=test_case.ipv6)
             server.start()
             server.configure_handler(
                 delay=test_case.server_delay,
@@ -297,18 +322,23 @@ async def run_all_tests(binary_path: str, test_cases: List[TestCase]) -> bool:
     total = len(test_cases)
     passed = 0
     failed = 0
+    skipped = 0
 
     print(f"\nRunning {total} tests for portcheck...\n")
 
     for i, test_case in enumerate(test_cases, 1):
         success = await run_test_case(binary_path, test_case, i, total)
-        if success:
+        if success is None:
+            skipped += 1
+        elif success:
             passed += 1
         else:
             failed += 1
 
     # Print summary
     print(f"\nTests passed: {passed}/{total}")
+    if skipped > 0:
+        print(f"Tests skipped: {skipped}/{total}")
     if failed > 0:
         print(f"Tests failed: {failed}/{total}\n")
         return False
@@ -404,6 +434,54 @@ def get_test_cases() -> List[TestCase]:
             give_args=["--udp", "--host", "127.0.0.1", "--port", "{PORT}"],
             want_exit_code=0,
             use_udp=True,
+        ),
+
+        # IPv6 tests (against a server bound to ::1)
+        TestCase(
+            name="IPv6: TCP open port with unbracketed address",
+            give_args=["--host", "::1", "--port", "{PORT}"],
+            want_exit_code=0,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: TCP open port with bracketed address",
+            give_args=["--host", "[::1]", "--port", "{PORT}"],
+            want_exit_code=0,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: TCP host from CHECK_HOST environment variable",
+            give_args=["--port", "{PORT}"],
+            give_env={"CHECK_HOST": "::1"},
+            want_exit_code=0,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: UDP open port",
+            give_args=["--udp", "--host", "::1", "--port", "{PORT}"],
+            want_exit_code=0,
+            use_udp=True,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: TCP closed port check fails",
+            give_args=["--host", "::1", "--port", "1"],
+            want_exit_code=1,
+            want_stderr_contains="on host '::1' is not accessible",
+            no_server=True,
+            ipv6=True,
+        ),
+
+        TestCase(
+            name="IPv6: UDP closed port check fails",
+            give_args=["--udp", "--host", "::1", "--port", "1"],
+            want_exit_code=1,
+            no_server=True,
+            ipv6=True,
         ),
 
         TestCase(
@@ -914,6 +992,9 @@ def main():
         return 1
 
     # Run tests
+    global IPV6_AVAILABLE
+    IPV6_AVAILABLE = ipv6_available()
+
     test_cases = get_test_cases()
     success = asyncio.run(run_all_tests(args.bin, test_cases))
 

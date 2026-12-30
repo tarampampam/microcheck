@@ -118,7 +118,7 @@ Options:
   -H, --header              Add custom HTTP header (can be used multiple times)
       --basic-auth          Basic auth credentials (username:password) [$CHECK_BASIC_AUTH]
       --basic-auth-env      Change env variable name for --basic-auth
-      --host                Override hostname from URL [$CHECK_HOST]
+      --host                Override hostname (or IPv4/IPv6 address) from URL [$CHECK_HOST]
       --host-env            Change env variable name for --host
   -p, --port                Override port from URL [$CHECK_PORT]
       --port-env            Change env variable name for --port
@@ -135,7 +135,15 @@ httpscheck https://localhost:8080/health
 
 # Auto-detect (httpscheck only): tries HTTPS first, falls back to HTTP on TLS error
 httpscheck localhost:8080/health
+
+# IPv6 address (must be enclosed in square brackets)
+httpcheck http://[::1]:8080/health
 ```
+
+> [!NOTE]
+> Both IPv4 and IPv6 are supported. Hostnames (like `localhost`) resolve to their first IPv4 address; the first IPv6
+> address is used only when the host has no IPv4 address. The `--host` flag accepts an IPv6 address with or without
+> brackets.
 
 ### `portcheck`
 
@@ -158,7 +166,7 @@ Options:
   -h, --help        Show this help message
       --tcp         Use TCP protocol (default)
       --udp         Use UDP protocol
-      --host        Target hostname or IPv4 address (default: "127.0.0.1") [$CHECK_HOST]
+      --host        Target hostname, IPv4 or IPv6 address (default: "127.0.0.1") [$CHECK_HOST]
       --host-env    Change env variable name for --host
   -p, --port        Target port number (required) [$CHECK_PORT]
       --port-env    Change env variable name for --port
@@ -174,7 +182,14 @@ portcheck --port 80
 
 # Check UDP port 53 on example.com
 portcheck --udp --port 53 --host example.com
+
+# Check TCP port 8080 on an IPv6 address
+portcheck --port 8080 --host ::1
 ```
+
+> [!NOTE]
+> Both IPv4 and IPv6 are supported. Hostnames resolve to their first IPv4 address; the first IPv6 address is used
+> only when the host has no IPv4 address.
 
 ### `parallel`
 

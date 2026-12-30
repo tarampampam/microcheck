@@ -30,8 +30,10 @@ typedef enum {
 typedef struct {
   HttpProto proto; // URL protocol
 
-  const char *host; // pointer to host substring within original URL
-  size_t host_len;  // length of host substring
+  // pointer to host substring within original URL; for a bracketed IPv6
+  // literal ("[::1]") it points inside the brackets, which are not included
+  const char *host;
+  size_t host_len; // length of host substring
 
   int port; // port number (0 if not specified and protocol is PROTO_NONE)
 
@@ -47,6 +49,7 @@ typedef enum {
   URL_PARSING_OK,
   URL_PARSING_CONTAINS_CRLF,
   URL_PARSING_EMPTY_HOSTNAME,
+  URL_PARSING_INVALID_IPV6_HOST, // malformed bracketed IPv6 literal
   URL_PARSING_INVALID_PORT,
   URL_PARSING_INVALID_CHARS_AFTER_PORT,
 } HttpUrlParsingErrorCode;
